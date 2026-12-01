@@ -109,6 +109,7 @@ export function NewPurchaseClient({ suppliers, variants }: NewPurchaseClientProp
     if (!file) return;
 
     const isImage = file.type.startsWith("image/");
+    const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
     if (!isImage && file.size > 3 * 1024 * 1024) {
       setError("PDF file is too large (max 3 MB for Vercel). Please upload a smaller PDF or a photo.");
       e.target.value = "";
@@ -116,7 +117,7 @@ export function NewPurchaseClient({ suppliers, variants }: NewPurchaseClientProp
     }
 
     setIsScanning(true);
-    setScanStage("Compressing & Reading Bill with Free OCR...");
+    setScanStage(isPdf ? "Extracting Text from PDF..." : "Compressing & Reading Bill with Free OCR...");
     setError(null);
 
     try {
@@ -134,6 +135,63 @@ export function NewPurchaseClient({ suppliers, variants }: NewPurchaseClientProp
           await worker.terminate();
         } catch (ocrErr) {
           console.warn("Client Tesseract OCR failed:", ocrErr);
+        }
+      } else if (isPdf) {
+        try {
+          const pdfjsLib = await import("pdfjs-dist");
+          pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+          const arrayBuffer = await file.arrayBuffer();
+          const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+          const pageLines: string[] = [];
+          const maxPages = Math.min(pdf.numPages, 5);
+
+          for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+            const page = await pdf.getPage(pageNum);
+            const content = await page.getTextContent();
+            const rows: { y: number; items: { x: number; str: string }[] }[] = [];
+
+            for (const item of content.items as any[]) {
+              if (!item.str || !item.str.trim()) continue;
+              const x = item.transform?.[4] ?? 0;
+              const y = Math.round((item.transform?.[5] ?? 0) / 4) * 4;
+              let row = rows.find((r) => Math.abs(r.y - y) <= 4);
+              if (!row) {
+                row = { y, items: [] };
+                rows.push(row);
+              }
+              row.items.push({ x, str: item.str.trim() });
+            }
+
+            rows.sort((a, b) => b.y - a.y);
+            for (const r of rows) {
+              r.items.sort((a, b) => a.x - b.x);
+              pageLines.push(r.items.map((i) => i.str).join(" "));
+            }
+          }
+
+          ocrText = pageLines.join("\n").trim();
+
+          // Fallback for scanned-image PDFs with no text layer
+          if (!ocrText && pdf.numPages >= 1) {
+            setScanStage("Scanned PDF detected — running Free OCR...");
+            const firstPage = await pdf.getPage(1);
+            const viewport = firstPage.getViewport({ scale: 1.8 });
+            const canvas = document.createElement("canvas");
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              await firstPage.render({ canvasContext: ctx, viewport, canvas } as any).promise;
+              const imgDataUrl = canvas.toDataURL("image/jpeg", 0.85);
+              const { createWorker } = await import("tesseract.js");
+              const worker = await createWorker("eng");
+              const { data } = await worker.recognize(imgDataUrl);
+              ocrText = data?.text || "";
+              await worker.terminate();
+            }
+          }
+        } catch (pdfErr) {
+          console.warn("Client PDF extraction failed:", pdfErr);
         }
       }
 
