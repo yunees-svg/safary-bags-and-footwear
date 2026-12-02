@@ -321,45 +321,60 @@ export function NewPurchaseClient({ suppliers, variants }: NewPurchaseClientProp
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    setLoading(true);
 
-    if (items.length === 0) {
-      setError("Please add at least one item to the invoice.");
-      setLoading(false);
+    if (!supplierId || !invoiceNumber.trim()) {
+      setError("Supplier and invoice number are required.");
       return;
     }
 
-    const res = await createPurchaseEntryAction({
-      supplier_id: supplierId,
-      invoice_number: invoiceNumber,
-      purchase_date: purchaseDate,
-      status,
-      items: items.map((i) => ({
-        variant_id: i.variant_id,
-        item_name: i.item_name,
-        quantity: Number(i.quantity),
-        unit_cost: Number(i.unit_cost),
-      })),
-    });
+    if (items.length === 0) {
+      setError("Please add at least one item to the invoice.");
+      return;
+    }
 
-    if (res?.error) {
-      setError(res.error);
-      setLoading(false);
-    } else {
-      // If AI detected cost price increases and owner enabled Margin Guard, update catalog prices!
-      if (autoUpdateMargins && scanResult && scanResult.marginAlertCount > 0) {
-        const marginUpdates = scanResult.items
-          .filter((it) => it.costIncreased && it.matchedProductId)
-          .map((it) => ({
-            productId: it.matchedProductId!,
-            newCostPrice: it.unitCost,
-            newSellingPrice: it.recommendedSellingPrice,
-          }));
-        if (marginUpdates.length > 0) {
-          await applyMarginPriceUpdatesAction(marginUpdates);
-        }
+    setLoading(true);
+
+    try {
+      const marginUpdates =
+        autoUpdateMargins && scanResult && scanResult.marginAlertCount > 0
+          ? scanResult.items
+              .filter((it) => it.costIncreased && it.matchedProductId)
+              .map((it) => ({
+                productId: it.matchedProductId!,
+                newCostPrice: it.unitCost,
+                newSellingPrice: it.recommendedSellingPrice,
+              }))
+          : [];
+
+      const [res] = await Promise.all([
+        createPurchaseEntryAction({
+          supplier_id: supplierId,
+          invoice_number: invoiceNumber.trim(),
+          purchase_date: purchaseDate,
+          status,
+          items: items.map((i) => ({
+            variant_id: i.variant_id,
+            item_name: i.item_name,
+            quantity: Number(i.quantity),
+            unit_cost: Number(i.unit_cost),
+          })),
+        }),
+        marginUpdates.length > 0
+          ? applyMarginPriceUpdatesAction(marginUpdates).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (res?.error) {
+        setError(res.error);
+        setLoading(false);
+        return;
       }
+
       router.push("/admin/purchases");
+      router.refresh();
+    } catch (err: any) {
+      setError(err?.message || "Failed to save purchase invoice. Please try again.");
+      setLoading(false);
     }
   }
 
